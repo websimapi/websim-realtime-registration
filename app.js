@@ -18,7 +18,9 @@ export async function initApp(){
   await openUserDB();
 
   const creator = await window.websim.getCreator();
-  const creatorId = creator.id;
+  const creatorUserId = creator.id; // owner's user id
+  // will hold the connected creator's clientId when they are online
+  let creatorClientId = null;
 
   const room = new WebsimSocket();
   await room.initialize();
@@ -33,10 +35,18 @@ export async function initApp(){
 
   // update creator online status whenever peers change
   function updateCreatorStatus(){
-    const creatorPresent = !!room.peers[creatorId];
+    // find any connected peer whose peer.id matches the creator user id
+    creatorClientId = null;
+    for(const [clientId, peer] of Object.entries(room.peers || {})){
+      if(peer && peer.id === creatorUserId){
+        creatorClientId = clientId;
+        break;
+      }
+    }
+    const creatorPresent = !!creatorClientId;
     statusEl.textContent = creatorPresent ? `Creator online` : `Creator offline`;
     statusEl.className = creatorPresent ? "creator-online" : "creator-offline";
-    localRoleEl.textContent = room.clientId === creatorId ? "You are the creator (host)." : "You are a visitor.";
+    localRoleEl.textContent = room.clientId === creatorClientId ? "You are the creator (host)." : "You are a visitor.";
   }
 
   updateCreatorStatus();
@@ -119,7 +129,7 @@ export async function initApp(){
 
   regBtn.addEventListener("click", async () => {
     clearNotes();
-    if(!room.peers[creatorId]){
+    if(!creatorClientId){
       document.getElementById("reg-note").textContent = "Creator offline — registration unavailable";
       return;
     }
@@ -135,7 +145,7 @@ export async function initApp(){
     const derivedKey = await derivePasswordHash(password, saltB64);
     // send register request to creator
     try{
-      room.requestPresenceUpdate(creatorId, { type: 'register', username, salt: saltB64, derivedKey });
+      room.requestPresenceUpdate(creatorClientId, { type: 'register', username, salt: saltB64, derivedKey });
       document.getElementById("reg-note").textContent = "Registration request sent — waiting for host...";
     } catch(e){
       document.getElementById("reg-note").textContent = "Failed to send request";
@@ -178,7 +188,7 @@ export async function initApp(){
 
   logBtn.addEventListener("click", async () => {
     clearNotes();
-    if(!room.peers[creatorId]){
+    if(!creatorClientId){
       document.getElementById("log-note").textContent = "Creator offline — login unavailable";
       return;
     }
@@ -191,7 +201,7 @@ export async function initApp(){
     // start by requesting salt from host
     pendingSaltRequest = username;
     try{
-      room.requestPresenceUpdate(creatorId, { type: 'get-salt', username });
+      room.requestPresenceUpdate(creatorClientId, { type: 'get-salt', username });
       document.getElementById("log-note").textContent = "Requested salt from host...";
     } catch(err){
       document.getElementById("log-note").textContent = "Failed to request salt";
