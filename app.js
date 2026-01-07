@@ -18,7 +18,7 @@ export async function initApp(){
   await openUserDB();
 
   const creator = await window.websim.getCreator();
-  const creatorUserId = creator.id; // owner's user id
+  const creatorUsername = creator.username; // owner's username
   // will hold the connected creator's clientId when they are online
   let creatorClientId = null;
 
@@ -38,7 +38,7 @@ export async function initApp(){
     // find any connected peer whose peer.id matches the creator user id
     creatorClientId = null;
     for(const [clientId, peer] of Object.entries(room.peers || {})){
-      if(peer && peer.id === creatorUserId){
+      if(peer && peer.username === creatorUsername){
         creatorClientId = clientId;
         break;
       }
@@ -75,7 +75,7 @@ export async function initApp(){
   };
 
   // If this client is the creator, start host handler
-  if(room.clientId === creatorUserId){
+  if(room.clientId === creatorClientId){
     document.getElementById("local-role").textContent = "Host: validating and storing registrations locally.";
     room.subscribePresenceUpdateRequests(async (updateRequest, fromClientId) => {
       try{
