@@ -19,6 +19,8 @@ export async function initApp(){
 
   const creator = await window.websim.getCreator();
   const creatorUsername = creator.username; // owner's username
+  // store the creator's canonical clientId (if provided) as a fallback
+  const creatorKnownClientId = creator.clientId || null;
   // will hold the connected creator's clientId when they are online
   let creatorClientId = null;
 
@@ -35,7 +37,7 @@ export async function initApp(){
 
   // update creator online status whenever peers change
   function updateCreatorStatus(){
-    // find any connected peer whose peer.id matches the creator user id
+    // Try to find any connected peer whose username matches the creator username.
     creatorClientId = null;
     for(const [clientId, peer] of Object.entries(room.peers || {})){
       if(peer && peer.username === creatorUsername){
@@ -43,7 +45,17 @@ export async function initApp(){
         break;
       }
     }
-    const creatorPresent = !!creatorClientId;
+    // Fallback: if peer list didn't include the creator, use known creator clientId (e.g. when you're the host
+    // or the environment exposed the creator clientId).
+    if(!creatorClientId && creatorKnownClientId){
+      creatorClientId = creatorKnownClientId;
+    }
+    // Also, if this client is the creator (clientId matches known creator id), ensure creatorClientId reflects that.
+    if(room.clientId && creatorKnownClientId && room.clientId === creatorKnownClientId){
+      creatorClientId = room.clientId;
+    }
+
+    const creatorPresent = !!creatorClientId && (creatorClientId === room.clientId || !!room.peers?.[creatorClientId]);
     statusEl.textContent = creatorPresent ? `Creator online` : `Creator offline`;
     statusEl.className = creatorPresent ? "creator-online" : "creator-offline";
     localRoleEl.textContent = room.clientId === creatorClientId ? "You are the creator (host)." : "You are a visitor.";
