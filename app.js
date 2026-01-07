@@ -99,41 +99,41 @@ export async function initApp(){
           const { username, salt, derivedKey } = updateRequest;
           if(!username || !salt || !derivedKey){
             console.log('[HOST] Invalid registration payload from', fromClientId, updateRequest);
-            room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'register', message: 'Invalid registration payload' });
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Invalid registration payload' });
             return;
           }
           const exists = await hasUser(username);
           if(exists){
             console.log('[HOST] Registration failed - username exists:', username);
-            room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'register', message: 'Username already taken' });
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Username already taken' });
             return;
           }
           await addUser({ username, salt, derivedKey });
           console.log('[HOST] Stored new user:', username);
-          room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: true, event: 'register', message: 'Registration successful' });
+          room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: true, event: 'register', message: 'Registration successful' });
         } else if(updateRequest.type === 'login'){
           const { username, salt, derivedKey } = updateRequest;
           if(!username || !salt || !derivedKey){
             console.log('[HOST] Invalid login payload from', fromClientId, updateRequest);
-            room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'login', message: 'Invalid login payload' });
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Invalid login payload' });
             return;
           }
           const user = await getUser(username);
           if(!user){
             console.log('[HOST] Login attempt for unknown user:', username);
-            room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'login', message: 'Unknown username' });
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Unknown username' });
             return;
           }
           // NOTE: full verification happens by comparing derivedKey values sent by client after using host's salt.
           const ok = user.derivedKey === derivedKey;
           console.log('[HOST] Login verification for', username, 'result=', ok);
-          room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: ok, event: 'login', message: ok ? 'Login successful' : 'Invalid credentials' });
+          room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: ok, event: 'login', message: ok ? 'Login successful' : 'Invalid credentials' });
         } else if(updateRequest.type === 'get-salt'){
           const { username } = updateRequest;
           const user = await getUser(username);
           const salt = user ? user.salt : null;
           console.log('[HOST] Salt request for', username, 'found=', !!salt);
-          room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: !!salt, event: 'get-salt', salt, message: salt ? 'Salt delivered' : 'No such user' });
+          room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: !!salt, event: 'get-salt', salt, message: salt ? 'Salt delivered' : 'No such user' });
         }
       } catch (err){
         console.error('[HOST] Error handling presence update request:', err);
