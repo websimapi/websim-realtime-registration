@@ -91,45 +91,52 @@ export async function initApp(){
     document.getElementById("local-role").textContent = "Host: validating and storing registrations locally.";
     room.subscribePresenceUpdateRequests(async (updateRequest, fromClientId) => {
       try{
+        // diagnostic: log every incoming update request on host
+        console.log('[HOST] Received presence update request from', fromClientId, 'payload=', updateRequest);
+
         if(!updateRequest || !updateRequest.type) return;
         if(updateRequest.type === 'register'){
           const { username, salt, derivedKey } = updateRequest;
           if(!username || !salt || !derivedKey){
+            console.log('[HOST] Invalid registration payload from', fromClientId, updateRequest);
             room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'register', message: 'Invalid registration payload' });
             return;
           }
           const exists = await hasUser(username);
           if(exists){
+            console.log('[HOST] Registration failed - username exists:', username);
             room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'register', message: 'Username already taken' });
             return;
           }
           await addUser({ username, salt, derivedKey });
+          console.log('[HOST] Stored new user:', username);
           room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: true, event: 'register', message: 'Registration successful' });
         } else if(updateRequest.type === 'login'){
           const { username, salt, derivedKey } = updateRequest;
           if(!username || !salt || !derivedKey){
+            console.log('[HOST] Invalid login payload from', fromClientId, updateRequest);
             room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'login', message: 'Invalid login payload' });
             return;
           }
           const user = await getUser(username);
           if(!user){
+            console.log('[HOST] Login attempt for unknown user:', username);
             room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, event: 'login', message: 'Unknown username' });
             return;
           }
-          // Re-derive: we store salt and derivedKey. The client sent their derivedKey computed with the client's password+clientSalt.
-          // But safer approach: host must verify by using stored salt and compare stored derivedKey with a derivation using client's provided password? The host does NOT have password.
-          // Therefore, host should compare client's provided derivedKey computed using the stored salt (client must derive with stored salt). To ensure this, clients fetch stored salt first (via request) OR we adopt scheme:
-          // Simpler: client sends register-derivedKey computed with its random salt; host stores salt and derivedKey.
-          // For login: client requests salt from host first (requestPresenceUpdate type 'get-salt'), host replies with the stored salt, then client recomputes derivedKey using that salt and sends a 'login' request with derivedKey. To keep flow simple in UI below, we embed that two-step exchange.
-          room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: true, event: 'login', message: 'Host side login check -- placeholder' });
+          // NOTE: full verification happens by comparing derivedKey values sent by client after using host's salt.
+          const ok = user.derivedKey === derivedKey;
+          console.log('[HOST] Login verification for', username, 'result=', ok);
+          room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: ok, event: 'login', message: ok ? 'Login successful' : 'Invalid credentials' });
         } else if(updateRequest.type === 'get-salt'){
           const { username } = updateRequest;
           const user = await getUser(username);
           const salt = user ? user.salt : null;
+          console.log('[HOST] Salt request for', username, 'found=', !!salt);
           room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: !!salt, event: 'get-salt', salt, message: salt ? 'Salt delivered' : 'No such user' });
         }
       } catch (err){
-        console.error(err);
+        console.error('[HOST] Error handling presence update request:', err);
         room.send({ type: 'auth:response', echo: false, targetClientId: fromClientId, success: false, message: 'Host error' });
       }
     });
@@ -157,9 +164,11 @@ export async function initApp(){
     const derivedKey = await derivePasswordHash(password, saltB64);
     // send register request to creator
     try{
+      console.log('[CLIENT] Sending register request to', creatorClientId, { username, salt: saltB64 });
       room.requestPresenceUpdate(creatorClientId, { type: 'register', username, salt: saltB64, derivedKey });
       document.getElementById("reg-note").textContent = "Registration request sent — waiting for host...";
     } catch(e){
+      console.error('[CLIENT] Failed to send register request', e);
       document.getElementById("reg-note").textContent = "Failed to send request";
     }
   });
@@ -185,9 +194,11 @@ export async function initApp(){
         const pwd = document.getElementById("log-password").value;
         derivePasswordHash(pwd, d.salt).then(derivedKey => {
           try{
-            room.requestPresenceUpdate(creatorClientId, { type: 'login', username, derivedKey });
+            console.log('[CLIENT] Derived login key for', username, '; sending login request to', creatorClientId);
+            room.requestPresenceUpdate(creatorClientId, { type: 'login', username, derivedKey, salt: d.salt });
             document.getElementById("log-note").textContent = "Login request sent — waiting for host...";
           }catch(err){
+            console.error('[CLIENT] Failed to send login request', err);
             document.getElementById("log-note").textContent = "Failed to send login request";
           }
         });
@@ -213,9 +224,11 @@ export async function initApp(){
     // start by requesting salt from host
     pendingSaltRequest = username;
     try{
+      console.log('[CLIENT] Requesting salt for', username, 'from', creatorClientId);
       room.requestPresenceUpdate(creatorClientId, { type: 'get-salt', username });
       document.getElementById("log-note").textContent = "Requested salt from host...";
     } catch(err){
+      console.error('[CLIENT] Failed to request salt', err);
       document.getElementById("log-note").textContent = "Failed to request salt";
       pendingSaltRequest = null;
     }
