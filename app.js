@@ -75,7 +75,7 @@ export async function initApp(){
   };
 
   // If this client is the creator, start host handler
-  if(room.clientId === creatorId){
+  if(room.clientId === creatorUserId){
     document.getElementById("local-role").textContent = "Host: validating and storing registrations locally.";
     room.subscribePresenceUpdateRequests(async (updateRequest, fromClientId) => {
       try{
@@ -173,7 +173,7 @@ export async function initApp(){
         const pwd = document.getElementById("log-password").value;
         derivePasswordHash(pwd, d.salt).then(derivedKey => {
           try{
-            room.requestPresenceUpdate(creatorId, { type: 'login', username, derivedKey });
+            room.requestPresenceUpdate(creatorClientId, { type: 'login', username, derivedKey });
             document.getElementById("log-note").textContent = "Login request sent — waiting for host...";
           }catch(err){
             document.getElementById("log-note").textContent = "Failed to send login request";
