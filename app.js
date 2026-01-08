@@ -1,4 +1,4 @@
-import { openUserDB, hasUser, addUser, getUser, addSession, getSession, getAllSessions, deleteSession } from "./db.js";
+import { openUserDB, hasUser, addUser, getUser, addSession, getSession, getAllSessions, deleteSession, updateSession } from "./db.js";
 import { derivePasswordHash, calculateHMAC, generateSecureToken } from "./crypto.js";
 
 /*
@@ -10,6 +10,10 @@ import { derivePasswordHash, calculateHMAC, generateSecureToken } from "./crypto
 */
 
 export async function initApp(){
+  function isValidUsername(username){
+    return /^[a-zA-Z0-9_-]{3,32}$/.test(username);
+  }
+
   // 1. Enforce Transport Security
   if(location.protocol !== 'https:' && location.hostname !== 'localhost'){
     document.body.innerHTML = "<h1 style='color:red;padding:20px'>⚠️ Security Error: HTTPS required for secure transport.</h1>";
@@ -92,10 +96,12 @@ export async function initApp(){
             sessionStorage.setItem('authToken', d.sessionToken);
             console.log("✅ Session token stored");
           }
+          document.getElementById("logout-btn").style.display = "block";
         } else if(d.event === 'session-validate') {
           if(d.success){
              logEvent(`Session restored: ${d.username}`);
              document.getElementById("log-note").textContent = `Logged in as ${d.username}`;
+             document.getElementById("logout-btn").style.display = "block";
           } else {
              logEvent("Session expired or invalid");
              sessionStorage.removeItem('authToken');
@@ -139,17 +145,56 @@ export async function initApp(){
     
     // Store pending login challenges: clientId -> { username, challenge, timestamp }
     const loginChallenges = new Map();
+
+    // Brute Force Protection
+    const loginAttempts = new Map(); // username -> { count, lockUntil }
+    function checkLoginAttempts(username){
+      const record = loginAttempts.get(username);
+      if(record && Date.now() < record.lockUntil){
+        return { locked: true, message: `Too many failed attempts. Try again in ${Math.ceil((record.lockUntil - Date.now())/60000)} minutes.` };
+      }
+      return { locked: false };
+    }
+    function recordFailedLogin(username){
+      const record = loginAttempts.get(username) || { count: 0, lockUntil: 0 };
+      record.count++;
+      if(record.count >= 5){
+        record.lockUntil = Date.now() + 900000; // 15 min
+      }
+      loginAttempts.set(username, record);
+    }
     
+    // Rate Limiting
+    const rateLimits = new Map(); // clientId -> { count, resetTime }
+
     room.subscribePresenceUpdateRequests(async (updateRequest, fromClientId) => {
       try{
         // diagnostic: log every incoming update request on host
         console.log('[HOST] Received presence update request from', fromClientId, 'payload=', updateRequest);
+
+        // Rate Limit Check
+        const now = Date.now();
+        const rateRecord = rateLimits.get(fromClientId) || { count: 0, resetTime: now + 60000 };
+        if(now > rateRecord.resetTime){
+          rateRecord.count = 0;
+          rateRecord.resetTime = now + 60000;
+        }
+        rateRecord.count++;
+        rateLimits.set(fromClientId, rateRecord);
+        if(rateRecord.count > 10){ // Max 10 requests per minute
+           room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, message: 'Rate limit exceeded' });
+           return;
+        }
 
         if(!updateRequest || !updateRequest.type) return;
 
         // REGISTRATION
         if(updateRequest.type === 'register'){
           const { username, salt, derivedKey } = updateRequest;
+          if(!isValidUsername(username)){
+             room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Invalid username format' });
+             return;
+          }
           if(!username || !salt || !derivedKey){
             room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Invalid payload' });
             return;
@@ -200,6 +245,13 @@ export async function initApp(){
           }
           
           const { username, challenge } = record;
+
+          const lockStatus = checkLoginAttempts(username);
+          if(lockStatus.locked){
+             room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: lockStatus.message });
+             return;
+          }
+
           const user = await getUser(username); 
           
           if(!user){
@@ -215,10 +267,12 @@ export async function initApp(){
             // Issue Session Token
             const sessionToken = generateSecureToken();
             
-            // Store session in DB
-            await addSession({ token: sessionToken, username, expiry: Date.now() + 3600*1000 });
+            // Store session in DB (with activity tracking)
+            await addSession({ token: sessionToken, username, expiry: Date.now() + 3600*1000, lastActivity: Date.now() });
             console.log('[HOST] Session persisted in DB');
             
+            loginAttempts.delete(username); // Clear failures on success
+
             room.send({ 
               type: 'auth:response', 
               echo: true, 
@@ -230,6 +284,7 @@ export async function initApp(){
             });
           } else {
             console.log('[HOST] Login failed (bad signature) for', username);
+            recordFailedLogin(username);
             room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Invalid credentials' });
           }
           
@@ -252,6 +307,10 @@ export async function initApp(){
             return;
           }
           
+          // Update Activity
+          session.lastActivity = Date.now();
+          await updateSession(session);
+
           room.send({ 
             type: 'auth:response', 
             echo: true, 
@@ -272,6 +331,14 @@ export async function initApp(){
   // UI handlers for non-host clients and also host (host can register locally by using UI too — but host will still go through the same request mechanism; since requestPresenceUpdate targets creator and host === creator, the host handler will receive requests from itself as well — that's fine).
   const regBtn = document.getElementById("reg-submit");
   const logBtn = document.getElementById("log-submit");
+  const logoutBtn = document.getElementById("logout-btn");
+
+  logoutBtn.addEventListener("click", () => {
+    sessionStorage.removeItem('authToken');
+    document.getElementById("log-note").textContent = "";
+    logoutBtn.style.display = "none";
+    logEvent("Logged out");
+  });
 
   regBtn.addEventListener("click", async () => {
     clearNotes();
@@ -281,6 +348,21 @@ export async function initApp(){
     }
     const username = document.getElementById("reg-username").value.trim();
     const password = document.getElementById("reg-password").value;
+    
+    // Validation
+    if(!isValidUsername(username)){
+       document.getElementById("reg-note").textContent = "Username: 3-32 chars, alphanumeric only";
+       return;
+    }
+    if(password.length < 8){
+      document.getElementById("reg-note").textContent = "Password must be 8+ chars";
+      return;
+    }
+    if(!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password)){
+      document.getElementById("reg-note").textContent = "Password needs uppercase, lowercase, and number";
+      return;
+    }
+
     if(!username || !password){
       document.getElementById("reg-note").textContent = "Missing username or password";
       return;

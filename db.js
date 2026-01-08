@@ -96,3 +96,12 @@ export async function deleteSession(token){
     req.onerror = () => reject(req.error);
   });
 }
+
+export async function updateSession(session){
+  const { store } = await tx(STORE_SESSIONS, 'readwrite');
+  return new Promise((resolve,reject) => {
+    const req = store.put(session);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}

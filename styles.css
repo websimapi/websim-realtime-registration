@@ -18,3 +18,14 @@ html,body,#app{height:100%;margin:0;padding:16px;background:var(--bg);}
 #events-log{font-size:13px;color:var(--muted);min-height:40px}
 .creator-online{color:green;font-weight:600}
 .creator-offline{color:var(--danger);font-weight:600}
+#logout-btn {
+  padding: 6px 12px;
+  background: var(--danger);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  height: 30px;
+}
