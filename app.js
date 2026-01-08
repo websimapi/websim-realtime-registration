@@ -1,4 +1,4 @@
-import { openUserDB, hasUser, addUser, getUser } from "./db.js";
+import { openUserDB, hasUser, addUser, getUser, addSession, getSession } from "./db.js";
 import { derivePasswordHash, calculateHMAC, generateSecureToken } from "./crypto.js";
 
 /*
@@ -16,6 +16,10 @@ export async function initApp(){
     throw new Error("Insecure context");
   }
 
+  // Security diagnostics
+  console.log("🔐 Security Status:");
+  console.log("- Protocol:", location.protocol);
+
   // ensure DB exists (hosts will actually create users; clients don't need it)
   await openUserDB();
 
@@ -29,6 +33,8 @@ export async function initApp(){
 
   const room = new WebsimSocket();
   await room.initialize();
+
+  console.log("- WebsimSocket transport:", room._transport || "unknown (managed by platform)");
 
   const statusEl = document.getElementById("creator-status");
   const localRoleEl = document.getElementById("local-role");
@@ -61,6 +67,16 @@ export async function initApp(){
 
   await updateCreatorStatus();
   const unsubPresence = room.subscribePresence(() => updateCreatorStatus());
+
+  // Check for existing session
+  const storedToken = sessionStorage.getItem('authToken');
+  if(storedToken && (isHost || currentCreatorClientId)){
+    console.log("[CLIENT] Validating stored session...");
+    const target = isHost ? room.clientId : currentCreatorClientId;
+    if(target){
+       room.requestPresenceUpdate(target, { type: 'validate-session', sessionToken: storedToken });
+    }
+  }
   room.onmessage = (evt) => {
     // listen for host responses
     const d = evt.data;
@@ -73,7 +89,16 @@ export async function initApp(){
           document.getElementById("log-note").textContent = "Login success ✓";
           if(d.sessionToken){
             console.log("Session Token Received:", d.sessionToken);
-            // In a real app, store this: sessionStorage.setItem('authToken', d.sessionToken);
+            sessionStorage.setItem('authToken', d.sessionToken);
+            console.log("✅ Session token stored");
+          }
+        } else if(d.event === 'session-validate') {
+          if(d.success){
+             logEvent(`Session restored: ${d.username}`);
+             document.getElementById("log-note").textContent = `Logged in as ${d.username}`;
+          } else {
+             logEvent("Session expired or invalid");
+             sessionStorage.removeItem('authToken');
           }
         }
         logEvent(d.message || "Success");
@@ -94,9 +119,7 @@ export async function initApp(){
     
     // Store pending login challenges: clientId -> { username, challenge, timestamp }
     const loginChallenges = new Map();
-    // 4. Session Management: Token -> { username, expiry }
-    const sessions = new Map();
-
+    
     room.subscribePresenceUpdateRequests(async (updateRequest, fromClientId) => {
       try{
         // diagnostic: log every incoming update request on host
@@ -171,7 +194,10 @@ export async function initApp(){
             console.log('[HOST] Login verified for', username);
             // Issue Session Token
             const sessionToken = generateSecureToken();
-            sessions.set(sessionToken, { username, expiry: Date.now() + 3600*1000 });
+            
+            // Store session in DB
+            await addSession({ token: sessionToken, username, expiry: Date.now() + 3600*1000 });
+            console.log('[HOST] Session persisted in DB');
             
             room.send({ 
               type: 'auth:response', 
@@ -188,6 +214,33 @@ export async function initApp(){
           }
           
           loginChallenges.delete(fromClientId);
+
+        // VALIDATE SESSION
+        } else if(updateRequest.type === 'validate-session'){
+          const { sessionToken } = updateRequest;
+          const session = await getSession(sessionToken);
+          
+          if(!session || session.expiry < Date.now()){
+            room.send({ 
+              type: 'auth:response', 
+              echo: true, 
+              targetClientId: fromClientId, 
+              success: false, 
+              event: 'session-validate',
+              message: 'Invalid or expired session' 
+            });
+            return;
+          }
+          
+          room.send({ 
+            type: 'auth:response', 
+            echo: true, 
+            targetClientId: fromClientId, 
+            success: true, 
+            event: 'session-validate',
+            username: session.username,
+            message: 'Session valid' 
+          });
         }
       } catch (err){
         console.error('[HOST] Error handling presence update request:', err);

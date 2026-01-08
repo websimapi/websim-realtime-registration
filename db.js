@@ -4,17 +4,22 @@
   { username: string (primary key), salt: base64 string, derivedKey: base64 string }
 */
 const DB_NAME = 'realtime-registration-db';
-const STORE = 'users';
+const STORE_USERS = 'users';
+const STORE_SESSIONS = 'sessions';
 let dbPromise = null;
 
 export function openUserDB(){
   if(dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    const r = indexedDB.open(DB_NAME, 1);
-    r.onupgradeneeded = () => {
+    // Version 2 adds sessions store
+    const r = indexedDB.open(DB_NAME, 2);
+    r.onupgradeneeded = (e) => {
       const db = r.result;
-      if(!db.objectStoreNames.contains(STORE)){
-        db.createObjectStore(STORE, { keyPath: 'username' });
+      if(!db.objectStoreNames.contains(STORE_USERS)){
+        db.createObjectStore(STORE_USERS, { keyPath: 'username' });
+      }
+      if(!db.objectStoreNames.contains(STORE_SESSIONS)){
+        db.createObjectStore(STORE_SESSIONS, { keyPath: 'token' });
       }
     };
     r.onsuccess = () => resolve(r.result);
@@ -30,7 +35,7 @@ async function tx(storeName, mode='readonly'){
 }
 
 export async function hasUser(username){
-  const { store } = await tx(STORE);
+  const { store } = await tx(STORE_USERS);
   return new Promise((resolve, reject) => {
     const req = store.get(username);
     req.onsuccess = () => resolve(!!req.result);
@@ -39,7 +44,7 @@ export async function hasUser(username){
 }
 
 export async function addUser(user){
-  const { store } = await tx(STORE, 'readwrite');
+  const { store } = await tx(STORE_USERS, 'readwrite');
   return new Promise((resolve,reject) => {
     const req = store.add(user);
     req.onsuccess = () => resolve(req.result);
@@ -48,9 +53,27 @@ export async function addUser(user){
 }
 
 export async function getUser(username){
-  const { store } = await tx(STORE);
+  const { store } = await tx(STORE_USERS);
   return new Promise((resolve,reject) => {
     const req = store.get(username);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function addSession(session){
+  const { store } = await tx(STORE_SESSIONS, 'readwrite');
+  return new Promise((resolve,reject) => {
+    const req = store.add(session);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function getSession(token){
+  const { store } = await tx(STORE_SESSIONS);
+  return new Promise((resolve,reject) => {
+    const req = store.get(token);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
