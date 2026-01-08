@@ -1,28 +1,34 @@
 import { openUserDB, hasUser, addUser, getUser } from "./db.js";
-import { derivePasswordHash, calculateHMAC } from "./crypto.js";
+import { derivePasswordHash, calculateHMAC, generateSecureToken } from "./crypto.js";
 
 /*
   High level:
-  - Use WebsimSocket to join a room (instantiated globally by environment).
-  - Determine this page's creator (project owner) via window.websim.getCreator().
-  - If this client is the creator (host) they accept registration/login requests via
-    subscribePresenceUpdateRequests and store/verify users in IndexedDB.
-  - Regular clients send requestPresenceUpdate to the creator's clientId with payloads:
-    { type: 'register', username, salt, derivedKey }
-    { type: 'login', username, salt, derivedKey } // salt here is computed client-side for comparison
-  - Host responds by broadcasting an event 'auth:response' with targetClientId and result; clients only act when target matches them.
+  - Security enforced: HTTPS required, strict creator ID verification.
+  - Host (creator) manages users in IndexedDB.
+  - Challenge-Response Auth with PBKDF2 + HMAC.
+  - Session tokens issued upon successful login.
 */
 
 export async function initApp(){
+  // 1. Enforce Transport Security
+  if(location.protocol !== 'https:' && location.hostname !== 'localhost'){
+    document.body.innerHTML = "<h1 style='color:red;padding:20px'>⚠️ Security Error: HTTPS required for secure transport.</h1>";
+    throw new Error("Insecure context");
+  }
+
   // ensure DB exists (hosts will actually create users; clients don't need it)
   await openUserDB();
 
   const creator = await window.websim.getCreator();
-  const creatorUsername = creator.username; // owner's username
-  // store the creator's canonical clientId (if provided) as a fallback
-  const creatorKnownClientId = creator.clientId || null;
-  // will hold the connected creator's clientId when they are online
-  let creatorClientId = null;
+  
+  // 2. Strict Peer Identity: Only trust the platform-authenticated clientId
+  // Do not fallback to username matching which can be spoofed.
+  const creatorClientId = creator.clientId; 
+  
+  if(!creatorClientId){
+    console.error("Could not obtain trusted Creator Client ID.");
+    // Functionality will fail securely (host check fails) rather than allowing impersonation
+  }
 
   const room = new WebsimSocket();
   await room.initialize();
@@ -37,28 +43,15 @@ export async function initApp(){
 
   // update creator online status whenever peers change
   function updateCreatorStatus(){
-    // Try to find any connected peer whose username matches the creator username.
-    creatorClientId = null;
-    for(const [clientId, peer] of Object.entries(room.peers || {})){
-      if(peer && peer.username === creatorUsername){
-        creatorClientId = clientId;
-        break;
-      }
-    }
-    // Fallback: if peer list didn't include the creator, use known creator clientId (e.g. when you're the host
-    // or the environment exposed the creator clientId).
-    if(!creatorClientId && creatorKnownClientId){
-      creatorClientId = creatorKnownClientId;
-    }
-    // Also, if this client is the creator (clientId matches known creator id), ensure creatorClientId reflects that.
-    if(room.clientId && creatorKnownClientId && room.clientId === creatorKnownClientId){
-      creatorClientId = room.clientId;
-    }
+    // We only trust the creatorClientId derived from window.websim.getCreator()
+    // We check if that specific ID is present in the room or is us.
+    
+    const isHost = room.clientId === creatorClientId;
+    const creatorOnline = isHost || (room.peers && room.peers[creatorClientId]);
 
-    const creatorPresent = !!creatorClientId && (creatorClientId === room.clientId || !!room.peers?.[creatorClientId]);
-    statusEl.textContent = creatorPresent ? `Creator online` : `Creator offline`;
-    statusEl.className = creatorPresent ? "creator-online" : "creator-offline";
-    localRoleEl.textContent = room.clientId === creatorClientId ? "You are the creator (host)." : "You are a visitor.";
+    statusEl.textContent = creatorOnline ? `Creator online` : `Creator offline`;
+    statusEl.className = creatorOnline ? "creator-online" : "creator-offline";
+    localRoleEl.textContent = isHost ? "You are the creator (host)." : "You are a visitor.";
   }
 
   updateCreatorStatus();
@@ -73,6 +66,10 @@ export async function initApp(){
           document.getElementById("reg-note").textContent = "Registered ✓";
         } else if(d.event === 'login') {
           document.getElementById("log-note").textContent = "Login success ✓";
+          if(d.sessionToken){
+            console.log("Session Token Received:", d.sessionToken);
+            // In a real app, store this: sessionStorage.setItem('authToken', d.sessionToken);
+          }
         }
         logEvent(d.message || "Success");
       } else {
@@ -92,6 +89,8 @@ export async function initApp(){
     
     // Store pending login challenges: clientId -> { username, challenge, timestamp }
     const loginChallenges = new Map();
+    // 4. Session Management: Token -> { username, expiry }
+    const sessions = new Map();
 
     room.subscribePresenceUpdateRequests(async (updateRequest, fromClientId) => {
       try{
@@ -165,7 +164,19 @@ export async function initApp(){
           
           if(expected === response){
             console.log('[HOST] Login verified for', username);
-            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: true, event: 'login', message: 'Login successful' });
+            // Issue Session Token
+            const sessionToken = generateSecureToken();
+            sessions.set(sessionToken, { username, expiry: Date.now() + 3600*1000 });
+            
+            room.send({ 
+              type: 'auth:response', 
+              echo: true, 
+              targetClientId: fromClientId, 
+              success: true, 
+              event: 'login', 
+              sessionToken,
+              message: 'Login successful' 
+            });
           } else {
             console.log('[HOST] Login failed (bad signature) for', username);
             room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Invalid credentials' });

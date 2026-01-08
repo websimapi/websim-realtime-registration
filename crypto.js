@@ -13,6 +13,12 @@ export async function derivePasswordHash(password, saltB64){
   return arrayBufferToBase64(derived);
 }
 
+export function generateSecureToken(length=32){
+  const arr = new Uint8Array(length);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, b => b.toString(16).padStart(2, "0")).join("");
+}
+
 export async function calculateHMAC(keyB64, dataString){
   const enc = new TextEncoder();
   const keyBuf = base64ToArrayBuffer(keyB64);
