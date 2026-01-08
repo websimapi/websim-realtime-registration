@@ -13,6 +13,14 @@ export async function derivePasswordHash(password, saltB64){
   return arrayBufferToBase64(derived);
 }
 
+export async function calculateHMAC(keyB64, dataString){
+  const enc = new TextEncoder();
+  const keyBuf = base64ToArrayBuffer(keyB64);
+  const key = await crypto.subtle.importKey('raw', keyBuf, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, enc.encode(dataString));
+  return arrayBufferToBase64(signature);
+}
+
 function base64ToArrayBuffer(b64){
   const bin = atob(b64);
   const len = bin.length;

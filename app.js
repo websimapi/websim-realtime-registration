@@ -1,5 +1,5 @@
 import { openUserDB, hasUser, addUser, getUser } from "./db.js";
-import { derivePasswordHash } from "./crypto.js";
+import { derivePasswordHash, calculateHMAC } from "./crypto.js";
 
 /*
   High level:
@@ -89,51 +89,89 @@ export async function initApp(){
   // If this client is the creator, start host handler
   if(room.clientId === creatorClientId){
     document.getElementById("local-role").textContent = "Host: validating and storing registrations locally.";
+    
+    // Store pending login challenges: clientId -> { username, challenge, timestamp }
+    const loginChallenges = new Map();
+
     room.subscribePresenceUpdateRequests(async (updateRequest, fromClientId) => {
       try{
         // diagnostic: log every incoming update request on host
         console.log('[HOST] Received presence update request from', fromClientId, 'payload=', updateRequest);
 
         if(!updateRequest || !updateRequest.type) return;
+
+        // REGISTRATION
         if(updateRequest.type === 'register'){
           const { username, salt, derivedKey } = updateRequest;
           if(!username || !salt || !derivedKey){
-            console.log('[HOST] Invalid registration payload from', fromClientId, updateRequest);
-            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Invalid registration payload' });
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Invalid payload' });
             return;
           }
           const exists = await hasUser(username);
           if(exists){
-            console.log('[HOST] Registration failed - username exists:', username);
-            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Username already taken' });
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'register', message: 'Username taken' });
             return;
           }
+          // Store the derivedKey. Host never sees password.
           await addUser({ username, salt, derivedKey });
           console.log('[HOST] Stored new user:', username);
           room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: true, event: 'register', message: 'Registration successful' });
-        } else if(updateRequest.type === 'login'){
-          const { username, salt, derivedKey } = updateRequest;
-          if(!username || !salt || !derivedKey){
-            console.log('[HOST] Invalid login payload from', fromClientId, updateRequest);
-            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Invalid login payload' });
-            return;
-          }
-          const user = await getUser(username);
-          if(!user){
-            console.log('[HOST] Login attempt for unknown user:', username);
-            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Unknown username' });
-            return;
-          }
-          // NOTE: full verification happens by comparing derivedKey values sent by client after using host's salt.
-          const ok = user.derivedKey === derivedKey;
-          console.log('[HOST] Login verification for', username, 'result=', ok);
-          room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: ok, event: 'login', message: ok ? 'Login successful' : 'Invalid credentials' });
-        } else if(updateRequest.type === 'get-salt'){
+        
+        // LOGIN STEP 1: INITIALIZATION
+        } else if(updateRequest.type === 'login-init'){
           const { username } = updateRequest;
           const user = await getUser(username);
-          const salt = user ? user.salt : null;
-          console.log('[HOST] Salt request for', username, 'found=', !!salt);
-          room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: !!salt, event: 'get-salt', salt, message: salt ? 'Salt delivered' : 'No such user' });
+          if(!user){
+             room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Unknown user' });
+             return;
+          }
+          // Generate a random challenge (nonce)
+          const challengeArr = crypto.getRandomValues(new Uint8Array(32));
+          const challenge = arrayBufferToBase64(challengeArr.buffer);
+          
+          loginChallenges.set(fromClientId, { username, challenge, timestamp: Date.now() });
+          setTimeout(() => loginChallenges.delete(fromClientId), 60000); // 1 min expiry
+          
+          // Send back salt and challenge
+          console.log('[HOST] Sending login challenge to', fromClientId);
+          room.send({ 
+            type: 'auth:challenge', 
+            echo: true, 
+            targetClientId: fromClientId, 
+            salt: user.salt, 
+            challenge 
+          });
+
+        // LOGIN STEP 2: VERIFICATION (Challenge-Response)
+        } else if(updateRequest.type === 'login-verify'){
+          const { response } = updateRequest;
+          const record = loginChallenges.get(fromClientId);
+          
+          if(!record){
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Session expired' });
+            return;
+          }
+          
+          const { username, challenge } = record;
+          const user = await getUser(username); 
+          
+          if(!user){
+             room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'User not found' });
+             return; 
+          }
+
+          // Verify HMAC: HMAC(storedKey, challenge) === response
+          const expected = await calculateHMAC(user.derivedKey, challenge);
+          
+          if(expected === response){
+            console.log('[HOST] Login verified for', username);
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: true, event: 'login', message: 'Login successful' });
+          } else {
+            console.log('[HOST] Login failed (bad signature) for', username);
+            room.send({ type: 'auth:response', echo: true, targetClientId: fromClientId, success: false, event: 'login', message: 'Invalid credentials' });
+          }
+          
+          loginChallenges.delete(fromClientId);
         }
       } catch (err){
         console.error('[HOST] Error handling presence update request:', err);
@@ -173,41 +211,53 @@ export async function initApp(){
     }
   });
 
-  // Login flow:
-  // 1) client requests salt for username (get-salt)
-  // 2) host responds with salt via auth:response event (event==='get-salt')
-  // 3) client derives key with returned salt + entered password and sends 'login' request with derivedKey
-  // 4) host compares derivedKey against stored derivedKey and responds auth:response (event==='login')
-  let pendingSaltRequest = null;
-  room.addEventListener = room.addEventListener || (()=>{}); // noop if missing
-
-  // Listen for 'get-salt' responses (they will come via room.onmessage above)
+  // Login flow (Secure Challenge-Response):
+  // 1) Client -> Host: 'login-init' { username }
+  // 2) Host -> Client: 'auth:challenge' { salt, challenge }
+  // 3) Client -> Host: 'login-verify' { response: HMAC(PBKDF2(pass, salt), challenge) }
+  // 4) Host -> Client: 'auth:response' { success }
+  
+  let pendingLoginUsername = null;
   const originalOnMessage = room.onmessage;
+  
   room.onmessage = (evt) => {
     if(originalOnMessage) originalOnMessage(evt);
     const d = evt.data;
-    if(d && d.type === "auth:response" && d.targetClientId === room.clientId && d.event === 'get-salt'){
-      if(d.success && d.salt){
-        // resume login by deriving and sending login request
-        const username = pendingSaltRequest;
-        pendingSaltRequest = null;
-        const pwd = document.getElementById("log-password").value;
-        derivePasswordHash(pwd, d.salt).then(derivedKey => {
-          try{
-            console.log('[CLIENT] Derived login key for', username, '; sending login request to', creatorClientId);
-            room.requestPresenceUpdate(creatorClientId, { type: 'login', username, derivedKey, salt: d.salt });
-            document.getElementById("log-note").textContent = "Login request sent — waiting for host...";
-          }catch(err){
-            console.error('[CLIENT] Failed to send login request', err);
-            document.getElementById("log-note").textContent = "Failed to send login request";
-          }
-        });
-      } else {
-        document.getElementById("log-note").textContent = d.message || "No such user";
-        pendingSaltRequest = null;
-      }
+    
+    // Handle Challenge
+    if(d && d.type === "auth:challenge" && d.targetClientId === room.clientId){
+      handleLoginChallenge(d);
     }
   };
+
+  async function handleLoginChallenge(data){
+     const { salt, challenge } = data;
+     const password = document.getElementById("log-password").value;
+     
+     if(!pendingLoginUsername || !password){
+       return;
+     }
+
+     try {
+       document.getElementById("log-note").textContent = "Computing proof...";
+       // 1. Re-derive the auth key (shared secret)
+       const derivedKey = await derivePasswordHash(password, salt);
+       
+       // 2. Sign the challenge (HMAC)
+       const response = await calculateHMAC(derivedKey, challenge);
+       
+       // 3. Send back proof
+       console.log('[CLIENT] Sending challenge response to', creatorClientId);
+       room.requestPresenceUpdate(creatorClientId, { 
+         type: 'login-verify', 
+         response 
+       });
+       document.getElementById("log-note").textContent = "Verifying...";
+     } catch(e) {
+       console.error("Error processing challenge", e);
+       document.getElementById("log-note").textContent = "Crypto error";
+     }
+  }
 
   logBtn.addEventListener("click", async () => {
     clearNotes();
@@ -221,16 +271,17 @@ export async function initApp(){
       document.getElementById("log-note").textContent = "Missing username or password";
       return;
     }
-    // start by requesting salt from host
-    pendingSaltRequest = username;
+    
+    pendingLoginUsername = username;
+    
     try{
-      console.log('[CLIENT] Requesting salt for', username, 'from', creatorClientId);
-      room.requestPresenceUpdate(creatorClientId, { type: 'get-salt', username });
-      document.getElementById("log-note").textContent = "Requested salt from host...";
+      console.log('[CLIENT] Initiating login for', username);
+      room.requestPresenceUpdate(creatorClientId, { type: 'login-init', username });
+      document.getElementById("log-note").textContent = "Requesting challenge...";
     } catch(err){
-      console.error('[CLIENT] Failed to request salt', err);
-      document.getElementById("log-note").textContent = "Failed to request salt";
-      pendingSaltRequest = null;
+      console.error('[CLIENT] Failed to initiate login', err);
+      document.getElementById("log-note").textContent = "Connection failed";
+      pendingLoginUsername = null;
     }
   });
 
