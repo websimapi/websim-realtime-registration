@@ -1,4 +1,4 @@
-import { openUserDB, hasUser, addUser, getUser, addSession, getSession } from "./db.js";
+import { openUserDB, hasUser, addUser, getUser, addSession, getSession, getAllSessions, deleteSession } from "./db.js";
 import { derivePasswordHash, calculateHMAC, generateSecureToken } from "./crypto.js";
 
 /*
@@ -116,6 +116,26 @@ export async function initApp(){
   // If this client is the creator, start host handler
   if(isHost){
     document.getElementById("local-role").textContent = "Host: validating and storing registrations locally.";
+
+    // Periodic cleanup of expired sessions
+    setInterval(async () => {
+      try {
+        const allSessions = await getAllSessions();
+        const now = Date.now();
+        let removedCount = 0;
+        for(const session of allSessions){
+          if(session.expiry < now){
+            await deleteSession(session.token);
+            removedCount++;
+          }
+        }
+        if(removedCount > 0) {
+          console.log(`[HOST] Cleanup: Removed ${removedCount} expired session(s).`);
+        }
+      } catch (err) {
+        console.error('[HOST] Session cleanup failed:', err);
+      }
+    }, 300000); // Every 5 minutes
     
     // Store pending login challenges: clientId -> { username, challenge, timestamp }
     const loginChallenges = new Map();

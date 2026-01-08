@@ -78,3 +78,21 @@ export async function getSession(token){
     req.onerror = () => reject(req.error);
   });
 }
+
+export async function getAllSessions(){
+  const { store } = await tx(STORE_SESSIONS);
+  return new Promise((resolve,reject) => {
+    const req = store.getAll();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function deleteSession(token){
+  const { store } = await tx(STORE_SESSIONS, 'readwrite');
+  return new Promise((resolve,reject) => {
+    const req = store.delete(token);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
