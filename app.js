@@ -19,16 +19,13 @@ export async function initApp(){
   // ensure DB exists (hosts will actually create users; clients don't need it)
   await openUserDB();
 
-  const creator = await window.websim.getCreator();
+  // 2. Verify Ownership using Websim API
+  const projectOwner = await window.websim.getCreator();
+  const currentUser = await window.websim.getCurrentUser();
+  const isHost = projectOwner.id === currentUser.id;
   
-  // 2. Strict Peer Identity: Only trust the platform-authenticated clientId
-  // Do not fallback to username matching which can be spoofed.
-  const creatorClientId = creator.clientId; 
-  
-  if(!creatorClientId){
-    console.error("Could not obtain trusted Creator Client ID.");
-    // Functionality will fail securely (host check fails) rather than allowing impersonation
-  }
+  console.log("Creator:", projectOwner.username);
+  console.log(isHost ? "You are the creator of this page!" : "You are a visitor.");
 
   const room = new WebsimSocket();
   await room.initialize();
@@ -41,20 +38,28 @@ export async function initApp(){
     eventsLog.textContent = text;
   }
 
+  // This will be updated dynamically to route requests correctly
+  let currentCreatorClientId = projectOwner.clientId;
+
   // update creator online status whenever peers change
-  function updateCreatorStatus(){
-    // We only trust the creatorClientId derived from window.websim.getCreator()
-    // We check if that specific ID is present in the room or is us.
-    
-    const isHost = room.clientId === creatorClientId;
-    const creatorOnline = isHost || (room.peers && room.peers[creatorClientId]);
+  async function updateCreatorStatus(){
+    // Refresh creator info to get the latest clientId if they just joined
+    const latestCreator = await window.websim.getCreator();
+    currentCreatorClientId = latestCreator.clientId;
+
+    const creatorOnline = isHost || !!currentCreatorClientId;
 
     statusEl.textContent = creatorOnline ? `Creator online` : `Creator offline`;
     statusEl.className = creatorOnline ? "creator-online" : "creator-offline";
-    localRoleEl.textContent = isHost ? "You are the creator (host)." : "You are a visitor.";
+    
+    if (isHost) {
+      localRoleEl.textContent = "You are the creator (host).";
+    } else {
+      localRoleEl.textContent = creatorOnline ? "Creator is active. You can register/login." : "Creator is offline.";
+    }
   }
 
-  updateCreatorStatus();
+  await updateCreatorStatus();
   const unsubPresence = room.subscribePresence(() => updateCreatorStatus());
   room.onmessage = (evt) => {
     // listen for host responses
@@ -84,7 +89,7 @@ export async function initApp(){
   };
 
   // If this client is the creator, start host handler
-  if(room.clientId === creatorClientId){
+  if(isHost){
     document.getElementById("local-role").textContent = "Host: validating and storing registrations locally.";
     
     // Store pending login challenges: clientId -> { username, challenge, timestamp }
@@ -197,7 +202,7 @@ export async function initApp(){
 
   regBtn.addEventListener("click", async () => {
     clearNotes();
-    if(!creatorClientId){
+    if(!currentCreatorClientId && !isHost){
       document.getElementById("reg-note").textContent = "Creator offline — registration unavailable";
       return;
     }
@@ -213,8 +218,9 @@ export async function initApp(){
     const derivedKey = await derivePasswordHash(password, saltB64);
     // send register request to creator
     try{
-      console.log('[CLIENT] Sending register request to', creatorClientId, { username, salt: saltB64 });
-      room.requestPresenceUpdate(creatorClientId, { type: 'register', username, salt: saltB64, derivedKey });
+      const target = isHost ? room.clientId : currentCreatorClientId;
+      console.log('[CLIENT] Sending register request to host', target);
+      room.requestPresenceUpdate(target, { type: 'register', username, salt: saltB64, derivedKey });
       document.getElementById("reg-note").textContent = "Registration request sent — waiting for host...";
     } catch(e){
       console.error('[CLIENT] Failed to send register request', e);
@@ -258,8 +264,9 @@ export async function initApp(){
        const response = await calculateHMAC(derivedKey, challenge);
        
        // 3. Send back proof
-       console.log('[CLIENT] Sending challenge response to', creatorClientId);
-       room.requestPresenceUpdate(creatorClientId, { 
+       const target = isHost ? room.clientId : currentCreatorClientId;
+       console.log('[CLIENT] Sending challenge response to host', target);
+       room.requestPresenceUpdate(target, { 
          type: 'login-verify', 
          response 
        });
@@ -272,7 +279,7 @@ export async function initApp(){
 
   logBtn.addEventListener("click", async () => {
     clearNotes();
-    if(!creatorClientId){
+    if(!currentCreatorClientId && !isHost){
       document.getElementById("log-note").textContent = "Creator offline — login unavailable";
       return;
     }
@@ -286,8 +293,9 @@ export async function initApp(){
     pendingLoginUsername = username;
     
     try{
-      console.log('[CLIENT] Initiating login for', username);
-      room.requestPresenceUpdate(creatorClientId, { type: 'login-init', username });
+      const target = isHost ? room.clientId : currentCreatorClientId;
+      console.log('[CLIENT] Initiating login for', username, 'targeting', target);
+      room.requestPresenceUpdate(target, { type: 'login-init', username });
       document.getElementById("log-note").textContent = "Requesting challenge...";
     } catch(err){
       console.error('[CLIENT] Failed to initiate login', err);
